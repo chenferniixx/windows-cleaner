@@ -1,0 +1,7 @@
+build/
+dist/
+installer_output/
+__pycache__/
+*.spec
+_version.py
+*.log
