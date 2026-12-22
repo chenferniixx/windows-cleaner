@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import tkinter.font as tkfont
 from ctypes import wintypes
 from pathlib import Path
 from tkinter import messagebox
@@ -21,6 +22,8 @@ from xml.sax.saxutils import escape as xml_escape
 import customtkinter as ctk
 import pystray
 from PIL import Image, ImageDraw
+
+from scene import ScanScene, windows_reduce_motion
 
 try:
     from _version import VERSION  # สร้างโดย build.ps1
@@ -76,6 +79,7 @@ DEFAULT_CONFIG = {
     "auto_clean": False,
     "threshold_gb": 10,
     "close_to_tray": True,
+    "reduce_motion": False,
     "selected": {"user_temp": True, "win_temp": True, "prefetch": True,
                  "recycle": True, "browser": True, "downloads": False},
 }
@@ -113,11 +117,13 @@ def fmt_size(n: float) -> str:
         n /= 1024
 
 
-def walk_files(root):
+def walk_files(root, cancel=None):
     """เดินไล่ไฟล์ทั้งหมดใต้ root; ข้ามสิ่งที่เข้าไม่ได้ และข้ามโฟลเดอร์ของโปรแกรมเอง (_MEI)"""
     own = getattr(sys, "_MEIPASS", None)
     stack = [str(root)]
     while stack:
+        if cancel is not None and cancel.is_set():
+            return
         d = stack.pop()
         try:
             it = os.scandir(d)
@@ -125,6 +131,8 @@ def walk_files(root):
             continue
         with it:
             for e in it:
+                if cancel is not None and cancel.is_set():
+                    return
                 try:
                     if e.is_symlink():
                         continue
@@ -138,11 +146,11 @@ def walk_files(root):
                     continue
 
 
-def scan_dirs(dirs):
+def scan_dirs(dirs, cancel=None):
     items = []
     for d in dirs:
         if os.path.isdir(d):
-            items.extend(walk_files(d))
+            items.extend(walk_files(d, cancel))
     return items
 
 
@@ -220,18 +228,18 @@ CATEGORIES = [
 ]
 
 
-def scan_category(key):
+def scan_category(key, cancel=None):
     """คืน (items[(path,size)], total_bytes)"""
     if key == "user_temp":
-        items = scan_dirs([tempfile.gettempdir()])
+        items = scan_dirs([tempfile.gettempdir()], cancel)
     elif key == "win_temp":
-        items = scan_dirs([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Temp")])
+        items = scan_dirs([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Temp")], cancel)
     elif key == "prefetch":
-        items = scan_dirs([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Prefetch")])
+        items = scan_dirs([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Prefetch")], cancel)
     elif key == "recycle":
         return [], recycle_bin_size()
     elif key == "browser":
-        items = scan_dirs(browser_cache_dirs())
+        items = scan_dirs(browser_cache_dirs(), cancel)
     elif key == "downloads":
         items = old_downloads()
     else:
@@ -362,16 +370,30 @@ class App(ctk.CTk):
         self.results = {}       # key -> (items, total)
         self.last_auto = 0.0
         self.quitting = False
+        self.cancel_event = threading.Event()
+        self.pending = None     # ผลสแกนที่รอขึ้นผิวน้ำ
+        self.face = "Noto Sans Thai" if "Noto Sans Thai" in tkfont.families() else "Leelawadee UI"
 
         self.title(f"Windows Cleaner v{VERSION}")
-        self.geometry("760x720")
-        self.minsize(700, 660)
+        self.geometry("960x720")
+        self.minsize(860, 660)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.tabs = ctk.CTkTabview(self)
-        self.tabs.pack(fill="both", expand=True, padx=14, pady=14)
-        self.build_dashboard(self.tabs.add("Dashboard"))
-        self.build_settings(self.tabs.add("Settings"))
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self.build_sidebar()
+        self.pages = {}
+        for name, build in (("Dashboard", self.build_dashboard), ("Settings", self.build_settings)):
+            page = ctk.CTkFrame(self, corner_radius=0, fg_color="#14171c")
+            body = ctk.CTkFrame(page, fg_color="transparent")
+            body.pack(fill="both", expand=True, padx=20, pady=14)
+            build(body)
+            self.pages[name] = page
+        self.scene = ScanScene(self, self.face, self.scene_scaling, on_cancel=self.cancel_scan,
+                               on_surface=self.commit_scan, on_closed=self.scan_aborted,
+                               on_review=lambda: self.show_page("Dashboard"))
+        self.bind("<Escape>", lambda e: self.cancel_scan())
+        self.show_page("Dashboard")
 
         self.start_tray()
         self.update_disk()
@@ -380,26 +402,56 @@ class App(ctk.CTk):
         if start_hidden:
             self.withdraw()
 
+    # ---------- Sidebar / หน้า ----------
+    def build_sidebar(self):
+        side = ctk.CTkFrame(self, width=190, corner_radius=0, fg_color="#101318")
+        side.grid(row=0, column=0, sticky="ns")
+        side.pack_propagate(False)
+        ctk.CTkLabel(side, text="Windows Cleaner", font=(FONT, 16, "bold")).pack(pady=(22, 20))
+        self.nav = {}
+        for name in ("Dashboard", "Settings"):
+            btn = ctk.CTkButton(side, text=name, fg_color="transparent", hover_color="#1f242c",
+                                command=lambda n=name: self.show_page(n))
+            btn.pack(fill="x", padx=14, pady=4)
+            self.nav[name] = btn
+        ctk.CTkLabel(side, text=f"v{VERSION}", text_color="gray60",
+                     font=(FONT, 12)).pack(side="bottom", pady=14)
+
+    def show_page(self, name):
+        if self.scene.phase in ("dive", "explore", "rise", "return"):
+            return  # กำลังสแกน ให้กดยกเลิกก่อน
+        self.scene.close()
+        self.scene.grid_remove()
+        for key, page in self.pages.items():
+            if key == name:
+                page.grid(row=0, column=1, sticky="nsew")
+            else:
+                page.grid_remove()
+            self.nav[key].configure(fg_color="#1f242c" if key == name else "transparent")
+
     # ---------- Dashboard ----------
     def build_dashboard(self, tab):
-        card = ctk.CTkFrame(tab, corner_radius=12)
+        card = self.disk_card = ctk.CTkFrame(tab, corner_radius=12)
         card.pack(fill="x", pady=(4, 10))
-        ctk.CTkLabel(card, text=f"ไดรฟ์ {DRIVE[:2]}", font=(FONT, 16, "bold")).pack(anchor="w", padx=16, pady=(12, 0))
+        self.disk_title = ctk.CTkLabel(card, text=f"ไดรฟ์ {DRIVE[:2]}", font=(FONT, 16, "bold"))
+        self.disk_title.pack(anchor="w", padx=16, pady=(12, 0))
         self.disk_bar = ctk.CTkProgressBar(card, height=16)
         self.disk_bar.pack(fill="x", padx=16, pady=8)
         self.disk_lbl = ctk.CTkLabel(card, text="", font=(FONT, 13))
         self.disk_lbl.pack(anchor="w", padx=16, pady=(0, 12))
 
-        box = ctk.CTkFrame(tab, corner_radius=12)
+        box = self.cat_box = ctk.CTkFrame(tab, corner_radius=12)
         box.pack(fill="x", pady=(0, 10))
-        self.vars, self.size_lbls = {}, {}
+        self.vars, self.size_lbls, self.checks = {}, {}, {}
         for key, label in CATEGORIES:
             row = ctk.CTkFrame(box, fg_color="transparent")
             row.pack(fill="x", padx=12, pady=5)
             var = ctk.BooleanVar(value=self.cfg["selected"].get(key, True))
             self.vars[key] = var
-            ctk.CTkCheckBox(row, text=label, variable=var, font=(FONT, 13),
-                            command=self.save_selection).pack(side="left")
+            chk = ctk.CTkCheckBox(row, text=label, variable=var, font=(FONT, 13),
+                                  command=self.save_selection)
+            chk.pack(side="left")
+            self.checks[key] = chk
             lbl = ctk.CTkLabel(row, text="-", font=(FONT, 13, "bold"), text_color="#4aa3ff")
             lbl.pack(side="right", padx=6)
             self.size_lbls[key] = lbl
@@ -439,7 +491,7 @@ class App(ctk.CTk):
         ent.bind("<FocusOut>", lambda e: self.save_settings())
         ent.bind("<Return>", lambda e: self.save_settings())
 
-        ctk.CTkLabel(self.tabs.tab("Settings"),
+        ctk.CTkLabel(tab,
                      text="* ล้างอัตโนมัติจะใช้หมวดหมู่ที่ติ๊กไว้ในหน้า Dashboard (ค่าเริ่มต้นไม่รวม Downloads)",
                      font=(FONT, 12), text_color="gray70").pack(anchor="w", padx=16, pady=(0, 14))
 
@@ -451,6 +503,11 @@ class App(ctk.CTk):
         self.startup_var = ctk.BooleanVar(value=startup_enabled())
         ctk.CTkSwitch(tab, text="เปิดโปรแกรมพร้อมเปิดเครื่อง (Startup, ซ่อนที่ Tray)",
                       variable=self.startup_var, font=(FONT, 14), command=self.toggle_startup
+                      ).pack(anchor="w", padx=16, pady=6)
+
+        self.motion_var = ctk.BooleanVar(value=self.cfg["reduce_motion"])
+        ctk.CTkSwitch(tab, text="ลดการเคลื่อนไหว (ใช้การไล่สีแทนอนิเมชันดำน้ำ)",
+                      variable=self.motion_var, font=(FONT, 14), command=self.save_settings
                       ).pack(anchor="w", padx=16, pady=6)
 
         ctk.CTkButton(tab, text="ย่อไปซ่อนที่ System Tray ตอนนี้", command=self.hide_window
@@ -468,6 +525,7 @@ class App(ctk.CTk):
             self.thr_var.set(str(self.cfg["threshold_gb"]))
         self.cfg["auto_clean"] = self.auto_var.get()
         self.cfg["close_to_tray"] = self.tray_var.get()
+        self.cfg["reduce_motion"] = self.motion_var.get()
         save_config(self.cfg)
 
     def toggle_startup(self):
@@ -510,11 +568,23 @@ class App(ctk.CTk):
                     st = "disabled" if msg[1] else "normal"
                     self.scan_btn.configure(state=st)
                     self.clean_btn.configure(state=st)
+                elif kind == "scan_progress":
+                    if msg[1] is self.cancel_event and not msg[1].is_set():
+                        self.scene.set_progress(*msg[2:])
+                elif kind == "scan_done":
+                    if msg[1] is self.cancel_event and not msg[1].is_set():
+                        self.on_scan_done(msg[2])
+                elif kind == "scan_error":
+                    if msg[1] is self.cancel_event and not msg[1].is_set():
+                        msg[1].set()
+                        self.scene.abort(f"สแกนไม่สำเร็จ: {msg[2]}")
                 elif kind == "show":
                     self.show_window()
                 elif kind == "clean_now":
                     self.show_window()
-                    self.start_clean(confirm=False)
+                    if self.scene.phase in (None, "result"):
+                        self.show_page("Dashboard")
+                        self.start_clean(confirm=False)
                 elif kind == "exit":
                     self.quit_app()
                     return
@@ -533,24 +603,90 @@ class App(ctk.CTk):
     def start_scan(self):
         if not self.busy.acquire(blocking=False):
             return
-        threading.Thread(target=self._scan_job, daemon=True).start()
+        self.cancel_event = threading.Event()
+        self.pending = None
+        land = self.land_snapshot()
+        for page in self.pages.values():
+            page.grid_remove()
+        self.nav["Settings"].configure(state="disabled")
+        self.scene.grid(row=0, column=1, sticky="nsew")
+        self.update_idletasks()
+        self.scene.start(land, self.cfg["reduce_motion"] or windows_reduce_motion())
+        threading.Thread(target=self._scan_job, args=(self.cancel_event,), daemon=True).start()
 
-    def _scan_job(self):
+    def _scan_job(self, cancel):
         try:
             self.q.put(("busy", True))
             self.q.put(("log", "เริ่มสแกน..."))
-            n = len(CATEGORIES)
+            results, found, n = {}, 0, len(CATEGORIES)
             for i, (key, label) in enumerate(CATEGORIES):
-                self.q.put(("size", key, 0))
-                res = scan_category(key)
-                self.results[key] = res
-                self.q.put(("size", key, res[1]))
-                self.q.put(("progress", (i + 1) / n))
+                self.q.put(("scan_progress", cancel, i, n, label, found))
+                res = scan_category(key, cancel)
+                if cancel.is_set():
+                    return
+                results[key] = res
+                found += len(res[0])
                 self.q.put(("log", f"{label}: {fmt_size(res[1])} ({len(res[0])} ไฟล์)"))
-            self.q.put(("log", "สแกนเสร็จสิ้น"))
+            self.q.put(("scan_progress", cancel, n, n, "เสร็จแล้ว", found))
+            self.q.put(("scan_done", cancel, results))
+        except Exception as e:  # ป้องกันโปรแกรมเด้งปิด
+            self.q.put(("log", f"เกิดข้อผิดพลาด: {e}"))
+            self.q.put(("scan_error", cancel, str(e)))
         finally:
             self.q.put(("busy", False))
             self.busy.release()
+
+    def on_scan_done(self, results):
+        self.pending = results
+        total = sum(results[k][1] for k in self.selected_keys() if k in results)
+        self.scene.finish("พบพื้นที่ที่เลือกคืนได้", fmt_size(total), "ยังไม่มีไฟล์ใดถูกลบ")
+
+    def commit_scan(self):
+        """เรียกตอนเริ่มขึ้นผิวน้ำ: รับผลสแกนเข้าหน้า Dashboard"""
+        self.results = self.pending or {}
+        for key, (_, size) in self.results.items():
+            self.size_lbls[key].configure(text=fmt_size(size))
+        self.update_total()
+        self.progress.set(1)
+        self.nav["Settings"].configure(state="normal")
+        self.log_msg("สแกนเสร็จสิ้น")
+
+    def cancel_scan(self):
+        if self.scene.phase in ("dive", "explore"):
+            self.cancel_event.set()
+            self.scene.abort("ยกเลิกการสแกนแล้ว")
+
+    def scan_aborted(self, message):
+        self.nav["Settings"].configure(state="normal")
+        self.show_page("Dashboard")
+        self.log_msg(message)
+
+    def scene_scaling(self):
+        return ctk.ScalingTracker.get_widget_scaling(self)
+
+    def land_snapshot(self):
+        """ตำแหน่งจริงของ Dashboard เพื่อให้ฉากเลื่อนต่อเนื่องตอนเริ่มดำ"""
+        page = self.pages["Dashboard"]
+        if not page.winfo_ismapped():
+            return []
+        ox, oy = page.winfo_rootx(), page.winfo_rooty()
+
+        def box(w):
+            x, y = w.winfo_rootx() - ox, w.winfo_rooty() - oy
+            return x, y, x + w.winfo_width(), y + w.winfo_height()
+
+        items = [("rect", *box(self.disk_card), "#2b2b2b"), ("rect", *box(self.cat_box), "#2b2b2b")]
+        x0, y0, x1, y1 = box(self.disk_title)
+        items.append(("text", x0, (y0 + y1) / 2, self.disk_title.cget("text"), "white", 16, "bold"))
+        x0, y0, x1, y1 = box(self.disk_bar)
+        items.append(("rect", x0, y0 + 4, x0 + (x1 - x0) * self.disk_bar.get(), y1 - 4, "#1f6aa5"))
+        for key, label in CATEGORIES:
+            x0, y0, x1, y1 = box(self.checks[key])
+            items.append(("text", x0 + 34, (y0 + y1) / 2, label, "#dce4ee", 13, "normal"))
+        for widget, color in ((self.scan_btn, "#1f6aa5"), (self.clean_btn, "#c0392b"),
+                              (self.progress, "#4a4d50"), (self.log, "#1d1e1e")):
+            items.append(("rect", *box(widget), color))
+        return items
 
     def start_clean(self, confirm=True):
         keys = self.selected_keys()
@@ -573,11 +709,12 @@ class App(ctk.CTk):
             total_freed = total_skipped = 0
             for i, key in enumerate(keys):
                 label = dict(CATEGORIES)[key]
-                items, total = self.results.get(key) or scan_category(key)
+                # ล้างเอง: ใช้รายการที่ผู้ใช้เพิ่งตรวจ / ล้างอัตโนมัติ: สแกนใหม่เสมอ
+                items, total = (None if auto else self.results.get(key)) or scan_category(key)
                 freed, skipped = clean_category(key, items, total)
                 total_freed += freed
                 total_skipped += skipped
-                self.results[key] = ([], 0)
+                self.results.pop(key, None)  # ครั้งหน้าต้องสแกนใหม่
                 self.q.put(("size", key, 0))
                 self.q.put(("progress", (i + 1) / len(keys)))
                 self.q.put(("log", f"{label}: ล้าง {fmt_size(freed)}" + (f" (ข้าม {skipped} ไฟล์ที่ใช้งานอยู่)" if skipped else "")))
@@ -639,6 +776,8 @@ class App(ctk.CTk):
 
     def quit_app(self):
         self.quitting = True
+        self.cancel_event.set()
+        self.scene.close()
         try:
             self.icon.stop()
         except Exception:

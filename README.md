@@ -7,6 +7,7 @@ Windows junk-file cleaner written in Python with CustomTkinter (dark mode).
 - Scan and clean: User Temp, Windows Temp, Prefetch, Recycle Bin, Chrome/Edge cache, old installers in Downloads (.exe/.msi/.zip older than 30 days)
 - Files in use are skipped safely
 - Auto-clean when free space on C: drops below a threshold (default 10 GB)
+- Calm "dive and surface" scan animation with cancel (Esc) and a Reduce Motion option
 - System tray (pystray) and optional start-with-Windows (Task Scheduler, no UAC prompt at boot)
 - Requests Administrator rights (UAC) on launch
 
@@ -22,7 +23,7 @@ python cleaner.py
 ## Build installer
 Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 ```powershell
-.\build.ps1 -Version 1.0.2
+.\build.ps1 -Version 1.1.0
 ```
 Output: `installer_output\WindowsCleaner_Setup_<version>.exe`.
 
